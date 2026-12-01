@@ -20,4 +20,4 @@ Informatique industrielle
 
 === Observabilité
 
-* xref:installationConfigurationPrometeusRPI.adoc[]
+* xref:installationConfigurationPrometheusRPI.adoc[]

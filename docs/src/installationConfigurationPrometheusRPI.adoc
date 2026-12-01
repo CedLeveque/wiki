@@ -1,4 +1,4 @@
-= Déploiement et coniguration de Prometheus avec un Raspberry Pi 4B
+= Déploiement et configuration de Prometheus avec un Raspberry Pi 4B
 Connectivité
 :icons: font
 :toc: left
