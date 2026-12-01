@@ -1,0 +1,698 @@
+= Déploiement et coniguration de Prometheus avec un Raspberry Pi 4B
+Connectivité
+:icons: font
+:toc: left
+:imagesdir: ../assets/
+:data-uri:
+:sectnums:
+
+Procédure de mise en œuvre d'un environnement de test (*sandbox*) pour l'expérimentation du monitoring système et applicatif avec Prometheus, déployé par conteneurs Docker entre un poste de développement et un Raspberry Pi 4B (4 Go de RAM).
+
+toc::[]
+
+== Introduction
+
+=== Fondamentaux de Prometheus : rôle, architecture et fonctionnalités
+
+Prometheus est un système de monitoring et une base de données de séries temporelles (TSDB) open-source, conçu pour collecter des métriques numériques horodatées via un modèle pull (interrogation périodique d'endpoints HTTP /metrics, appelée scraping). Il est particulièrement adapté pour surveiller l'état technique d'infrastructures, d'OS, de conteneurs, d'agents et de passerelles edge.
+
+=== Fonctionnalités clés
+
+* Collecte par scraping et labels : Prometheus interroge des cibles (targets) à intervalles réguliers (scrape_interval) et enrichit chaque série temporelle avec des paires clé-valeur (job, instance, labels personnalisés).
+* Langage de requête PromQL : Permet de filtrer, agréger, dériver des taux (rate(), irate()) et calculer des tendances sur des fenêtres temporelles.
+* Recording rules : Précalcule des requêtes PromQL coûteuses dans de nouvelles séries temporelles pour accélérer les tableaux de bord et l'évaluation d'alertes.
+* Alerting (via Alertmanager) : Évalue des règles de seuil en PromQL et route les alertes (déduplication, groupement, inhibition) vers des canaux externes (webhook, e-mail, messagerie, ticketing).
+* Stockage local & extension : Stockage TSDB local efficace sur disque, complété par remote_write / remote_read vers des backends long terme ou centralisés (Thanos, Cortex, Mimir, VictoriaMetrics, PostgreSQL/TimescaleDB via connecteurs dédiés).
+* Visualisation : Intégration native avec Grafana pour construire des dashboards temps réel et historiques.
+
+== Objectif et architecture de la sandbox
+
+Mettre en place une infrastructure de supervision légère reposant sur le modèle **pull** de Prometheus afin de valider :
+
+* la collecte périodique de métriques système (*scraping*) sur un hôte distant ARM64 (Raspberry Pi 4B) ;
+* l'interrogation des séries temporelles via le langage **PromQL** ;
+* la résilience de la collecte lors d'une coupure réseau ou de l'arrêt d'un agent ;
+* le dimensionnement mémoire et stockage adapté à un nœud contraint de 4 Go de RAM (préparation au déploiement sur *edge nodes* Softing).
+
+.Répartition des rôles dans la sandbox
+[cols="25,35,40", options="header"]
+|===
+^| Équipement ^| Rôle dans la sandbox ^| Services déployés
+
+| Poste de développement
+| Serveur central de collecte, stockage TSDB et visualisation
+| Prometheus (`9090`), Grafana (`3000`)
+
+| Raspberry Pi 4B (4 Go)
+| Cible supervisée (émulation d'un *edge node* ARM64)
+| Node Exporter (`9100`), cAdvisor (`8080`)
+|===
+
+NOTE: L'architecture retenue sépare les fichiers Docker Compose par service et externalise les journaux dans des volumes dédiés afin de faciliter la maintenance et de préserver la carte SD ou le SSD du Raspberry Pi.
+
+== Prérequis matériels et logiciels
+
+Vérifier les éléments suivants avant d'engager le déploiement :
+
+* **Poste de développement :** système Linux (Ubuntu/Debian) équipé de Docker Engine et du plugin `docker compose`.
+* **Raspberry Pi 4B (4 Go de RAM) :** système d'exploitation 64 bits (`aarch64` / `arm64`), adresse IP fixe sur le LAN, Docker Engine et `docker compose` installés.
+* **Réseau :** connectivité IP directe entre le poste de développement et le Raspberry Pi sur les ports TCP `9100` (Node Exporter) et `8080` (cAdvisor).
+
+== Préparation des environnements Docker
+
+=== Créer l'arborescence et les réseaux sur le poste de développement
+
+Exécuter les commandes suivantes sur le poste de développement pour structurer les répertoires et isoler les flux :
+
+[source,bash]
+----
+mkdir -p ~/sandbox-prometheus/{prometheus/config,grafana/provisioning/datasources}
+docker network create monitoring-net
+----
+
+=== Créer l'arborescence sur le Raspberry Pi 4B
+
+Se connecter en SSH au Raspberry Pi et préparer les répertoires de travail :
+
+[source,bash]
+----
+mkdir -p ~/sandbox-edge/{node-exporter,cadvisor}
+docker network create edge-monitoring-net
+----
+
+== Déploiement de la cible sur le Raspberry Pi 4B
+
+=== Configurer Node Exporter
+
+Créer le fichier `~/sandbox-edge/node-exporter/docker-compose.yml` afin d'exposer les métriques matérielles et système de l'hôte (CPU, mémoire, disque, réseau, température) :
+
+[source,yaml]
+----
+services:
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: node-exporter
+    restart: unless-stopped
+    network_mode: host
+    pid: host
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.rootfs=/rootfs'
+      - '--path.sysfs=/host/sys'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+      - '--web.listen-address=:9100'
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          cpus: '0.25'
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+----
+
+TIP: L'option `network_mode: host` associée à `pid: host` permet à Node Exporter de lire directement les statistiques des interfaces réseau physiques et des processus du Raspberry Pi sans biais lié à la virtualisation réseau Docker.
+
+=== Configurer cAdvisor (métriques des conteneurs)
+
+Créer le fichier `~/sandbox-edge/cadvisor/docker-compose.yml` avec une configuration allégée spécifique au Raspberry Pi 4B pour limiter la consommation CPU et RAM :
+
+[source,yaml]
+----
+services:
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: cadvisor
+    restart: unless-stopped
+    privileged: true
+    ports:
+      - "8080:8080"
+    command:
+      - '--housekeeping_interval=15s'
+      - '--max_housekeeping_interval=30s'
+      - '--event_storage_event_limit=default=0'
+      - '--event_storage_age_limit=default=0'
+      - '--disable_metrics=advtcp,cpu_topology,cpuset,hugetlb,memory_numa,process,referenced_memory,resctrl,sched,tcp,udp'
+      - '--store_container_labels=false'
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    networks:
+      - edge-monitoring-net
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.35'
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  edge-monitoring-net:
+    external: true
+----
+
+IMPORTANT: Sur Raspberry Pi 4B, cAdvisor peut consommer une part importante du CPU s'il collecte toutes les métriques par défaut toutes les secondes. Les paramètres `--housekeeping_interval=15s` et `--disable_metrics` réduisent fortement son empreinte système tout en conservant les métriques essentielles (CPU, RAM, I/O réseau et disque par conteneur).
+
+=== Démarrer les agents sur le Raspberry Pi
+
+Lancer les deux services et vérifier leur bon fonctionnement :
+
+[source,bash]
+----
+docker compose -f ~/sandbox-edge/node-exporter/docker-compose.yml up -d
+docker compose -f ~/sandbox-edge/cadvisor/docker-compose.yml up -d
+curl -s http://localhost:9100/metrics | head -n 20
+----
+
+== Déploiement du serveur central sur le poste de développement
+
+=== Rédiger la configuration de Prometheus
+
+Créer le fichier `~/sandbox-prometheus/prometheus/config/prometheus.yml` en remplaçant `<IP_RASPBERRY_PI>` par l'adresse IP réelle du Raspberry Pi :
+
+[source,yaml]
+----
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+scrape_configs:
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels:
+          role: "monitoring-server"
+
+  - job_name: "rpi4b_system"
+    static_configs:
+      - targets: ["<IP_RASPBERRY_PI>:9100"]
+        labels:
+          device: "rpi4b-sandbox"
+          environment: "lab"
+
+  - job_name: "rpi4b_containers"
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["<IP_RASPBERRY_PI>:8080"]
+        labels:
+          device: "rpi4b-sandbox"
+          environment: "lab"
+----
+
+=== Configurer le conteneur Prometheus
+
+Créer le fichier `~/sandbox-prometheus/prometheus/docker-compose.yml` :
+
+[source,yaml]
+----
+services:
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: prometheus
+    restart: unless-stopped
+    user: "65534:65534"
+    ports:
+      - "9090:9090"
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+      - '--storage.tsdb.retention.size=2GB'
+      - '--web.enable-lifecycle'
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+      - prometheus_logs:/var/log/prometheus
+    networks:
+      - monitoring-net
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  prometheus_data:
+  prometheus_logs:
+
+networks:
+  monitoring-net:
+    external: true
+----
+
+=== Configurer Grafana et sa source de données
+
+Créer le fichier de provisionnement `~/sandbox-prometheus/grafana/provisioning/datasources/prometheus.yml` :
+
+[source,yaml]
+----
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+----
+
+Créer ensuite le fichier `~/sandbox-prometheus/grafana/docker-compose.yml` :
+
+[source,yaml]
+----
+services:
+  grafana:
+    image: grafana/grafana-oss:11.2.0
+    container_name: grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - grafana_logs:/var/log/grafana
+      - ./provisioning:/etc/grafana/provisioning:ro
+    networks:
+      - monitoring-net
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  grafana_data:
+  grafana_logs:
+
+networks:
+  monitoring-net:
+    external: true
+----
+
+WARNING: Modifier le mot de passe par défaut (`admin`) dès la première connexion à l'interface web Grafana (`http://localhost:3000`).
+
+=== Valider et démarrer la pile centrale
+
+Contrôler la syntaxe de configuration avec `promtool`, puis démarrer Prometheus et Grafana :
+
+[source,bash]
+----
+docker run --rm \
+  -v ~/sandbox-prometheus/prometheus/config/prometheus.yml:/etc/prometheus/prometheus.yml:ro \
+  prom/prometheus:v2.54.1 \
+  promtool check config /etc/prometheus/prometheus.yml
+
+docker compose -f ~/sandbox-prometheus/prometheus/docker-compose.yml up -d
+docker compose -f ~/sandbox-prometheus/grafana/docker-compose.yml up -d
+----
+
+NOTE: Pour recharger une modification de `prometheus.yml` sans redémarrer le conteneur, exécuter `curl -X POST http://localhost:9090/-/reload`.
+
+== Scénarios d'expérimentation et validation
+
+=== Vérifier l'état des cibles (Scraping)
+
+1. Ouvrir `http://localhost:9090/targets` dans un navigateur web.
+2. Contrôler que les trois jobs (`prometheus`, `rpi4b_system`, `rpi4b_containers`) affichent l'état **UP** et un temps de collecte inférieur à `500 ms`.
+
+=== Exécuter des requêtes PromQL de diagnostic
+
+Ouvrir `http://localhost:9090/graph` et tester les requêtes suivantes pour évaluer la charge du Raspberry Pi :
+
+.Requêtes PromQL essentielles pour le Raspberry Pi 4B
+[cols="35,65", options="header"]
+|===
+^| Indicateur souhaité ^| Requête PromQL
+
+| Disponibilité des cibles
+| `up{device="rpi4b-sandbox"}`
+
+| Taux d'utilisation CPU (%)
+| `100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle",device="rpi4b-sandbox"}[1m])) * 100)`
+
+| Mémoire RAM disponible (Mo)
+| `node_memory_MemAvailable_bytes{device="rpi4b-sandbox"} / 1024 / 1024`
+
+| Température du SoC (°C)
+| `node_hwmon_temp_celsius{device="rpi4b-sandbox"}`
+
+| Débit réseau entrant (octets/s)
+| `rate(node_network_receive_bytes_total{device="rpi4b-sandbox",device!="lo"}[1m])`
+
+| Mémoire consommée par conteneur (Mo)
+| `container_memory_usage_bytes{device="rpi4b-sandbox",name!=""} / 1024 / 1024`
+|===
+
+=== Tester la résilience réseau et l'interruption d'agent
+
+1. Stopper temporairement Node Exporter sur le Raspberry Pi :
++
+[source,bash]
+----
+docker compose -f ~/sandbox-edge/node-exporter/docker-compose.yml stop
+----
+2. Attendre 45 secondes et observer dans `http://localhost:9090/targets` le passage de la cible `rpi4b_system` à l'état **DOWN**.
+3. Relancer le service sur le Raspberry Pi :
++
+[source,bash]
+----
+docker compose -f ~/sandbox-edge/node-exporter/docker-compose.yml start
+----
+4. Vérifier dans l'onglet **Graph** de Prometheus la reprise automatique des points de mesure sans corruption de l'historique existant.
+
+=== Visualiser dans Grafana
+
+1. Se connecter à `http://localhost:3000`.
+2. Importer le tableau de bord communautaire **Node Exporter Full** (ID `1860`) en sélectionnant la source de données `Prometheus`.
+3. Vérifier l'affichage des courbes de charge CPU, mémoire, espace disque et trafic réseau du Raspberry Pi.
+
+== Configuration optionnelle : Prometheus local sur Raspberry Pi (Edge autonome)
+
+Dans le cas d'un *edge node* isolé ou soumis à des coupures WAN/OT intermittentes, déployer une instance Prometheus allégée directement sur le Raspberry Pi avec rétention courte et transfert vers le serveur central via `remote_write`.
+
+Créer le fichier `~/sandbox-edge/prometheus-local/docker-compose.yml` :
+
+[source,yaml]
+----
+services:
+  prometheus-edge:
+    image: prom/prometheus:v2.54.1
+    container_name: prometheus-edge
+    restart: unless-stopped
+    user: "65534:65534"
+    ports:
+      - "9090:9090"
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=24h'
+      - '--storage.tsdb.retention.size=512MB'
+      - '--web.enable-lifecycle'
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom_edge_data:/prometheus
+    networks:
+      - edge-monitoring-net
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: '0.50'
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  prom_edge_data:
+
+networks:
+  edge-monitoring-net:
+    external: true
+----
+
+CAUTION: Sur un Raspberry Pi 4B équipé de 4 Go de RAM, ne jamais laisser Prometheus sans limite mémoire (`deploy.resources.limits.memory`) ni avec une rétention longue, sous peine de saturer la RAM lors de requêtes PromQL lourdes ou de déclencher l'OOM Killer du noyau Linux.
+
+== Annexes
+
+.Glossaire
+[cols="15,35,35,15", options="header"]
+|===
+^| Abréviation ^| Anglais ^| Français ^| Thème
+
+| HTML
+| HyperText Markup Language
+| Langage de balisage conçu pour structurer et afficher les pages web.
+| Autre
+
+| DNS
+| Domain Name System
+| Service permettant de traduire un nom de domaine en adresse IP.
+| Réseau
+
+| IP
+| Internet Protocol
+| Protocole de communication assurant l'adressage et l'acheminement des paquets de données sur un réseau.
+| Réseau
+
+| TCP
+| Transmission Control Protocol
+| Protocole de transport orienté connexion garantissant la livraison fiable et ordonnée des données.
+| Réseau
+
+| UDP
+| User Datagram Protocol
+| Protocole de transport sans connexion privilégiant la rapidité de transmission à la fiabilité.
+| Réseau
+
+| DHCP
+| Dynamic Host Configuration Protocol
+| Service distribuant automatiquement les adresses IP et paramètres réseau aux équipements.
+| Réseau
+
+| VPN
+| Virtual Private Network
+| Technologie créant un tunnel sécurisé et chiffré sur un réseau public.
+| Cybersécurité
+
+| LAN
+| Local Area Network
+| Réseau informatique restreint à une zone géographique limitée (bureau, bâtiment).
+| Réseau
+
+| WAN
+| Wide Area Network
+| Réseau informatique couvrant de grandes distances géographiques (ex. Internet).
+| Réseau
+
+| VLAN
+| Virtual Local Area Network
+| Réseau local logique permettant de segmenter le trafic indépendamment de la topologie physique.
+| Réseau
+
+| NAT
+| Network Address Translation
+| Mécanisme modifiant les adresses IP source ou destination dans les en-têtes de paquets lors de leur transit.
+| Réseau
+
+| FW
+| Firewall
+| Équipement ou logiciel analysant et filtrant le trafic réseau selon des règles de sécurité définies.
+| Cybersécurité
+
+| IDS
+| Intrusion Detection System
+| Système de surveillance analysant le trafic réseau pour détecter des activités suspectes ou malveillantes.
+| Cybersécurité
+
+| IPS
+| Intrusion Prevention System
+| Système de sécurité analysant le trafic et bloquant automatiquement les attaques détectées.
+| Cybersécurité
+
+| SIEM
+| Security Information and Event Management
+| Plateforme centralisant et analysant les journaux d'événements pour détecter les menaces de sécurité.
+| Cybersécurité
+
+| SOC
+| Security Operations Center
+| Centre opérationnel chargé de surveiller, détecter et répondre aux incidents de cybersécurité.
+| Cybersécurité
+
+| EDR
+| Endpoint Detection and Response
+| Outil de surveillance continue des terminaux permettant de détecter et contrer les menaces avancées.
+| Cybersécurité
+
+| XDR
+| Extended Detection and Response
+| Solution intégrant la collecte et la corrélation de données de sécurité sur plusieurs couches (réseau, terminaux, cloud).
+| Cybersécurité
+
+| SSL / TLS
+| Secure Sockets Layer / Transport Layer Security
+| Protocoles de cryptographie assurant la confidentialité et l'intégrité des échanges sur réseau.
+| Cybersécurité
+
+| HTTPS
+| HyperText Transfer Protocol Secure
+| Protocole de communication web sécurisé par le chiffrement TLS/SSL.
+| Cybersécurité
+
+| SSH
+| Secure Shell
+| Protocole réseau sécurisé permettant d'accéder à distance et de commander un équipement de manière chiffrée.
+| Cybersécurité
+
+| OT
+| Operational Technology
+| Technologies matérielles et logicielles détectant ou causant un changement par le suivi direct ou le contrôle d'équipements industriels.
+| Connectivité
+
+| IT
+| Information Technology
+| Ensemble des technologies de traitement, de stockage et de transmission de l'information.
+| Autre
+
+| IoT
+| Internet of Things
+| Réseau d'objets physiques connectés capables de collecter et d'échanger des données.
+| Connectivité
+
+| IIoT
+| Industrial Internet of Things
+| Application des technologies de l'IoT au secteur industriel pour optimiser les processus de production.
+| Connectivité
+
+| MQTT
+| Message Queuing Telemetry Transport
+| Protocole de messagerie léger de type publication/abonnement, adapté aux contraintes des objets connectés.
+| Connectivité
+
+| OPC UA
+| Open Platform Communications Unified Architecture
+| Standard de communication interplateforme, orienté objet et sécurisé pour l'échange de données industrielles.
+| Connectivité
+
+| PROFINET
+| Process Field Net
+| Standard Ethernet industriel ouvert conçu pour la collecte de données et le contrôle en temps réel d'équipements d'automatisation.
+| Connectivité
+
+| PROFIBUS
+| Process Field Bus
+| Standard de réseau de terrain sériel utilisé pour relier des automates à des capteurs et actionneurs industriels.
+| Connectivité
+
+| PLC (API)
+| Programmable Logic Controller
+| Automate programmable industriel exécutant des commandes d'asservissement et de régulation.
+| Connectivité
+
+| SCADA
+| Supervisory Control and Data Acquisition
+| Système de télégestion et de contrôle supervisant les installations industrielles à grande échelle.
+| Connectivité
+
+| HMI (IHM)
+| Human-Machine Interface
+| Interface graphique ou matérielle permettant à un opérateur d'interagir avec une machine.
+| Connectivité
+
+| MAC
+| Media Access Control
+| Adresse physique unique attribuée à une carte réseau pour l'identifier au niveau de la couche liaison.
+| Réseau
+
+| BGP
+| Border Gateway Protocol
+| Protocole de routage externe échangeant des informations de routage entre systèmes autonomes sur Internet.
+| Réseau
+
+| OSPF
+| Open Shortest Path First
+| Protocole de routage interne permettant de déterminer le chemin le plus court au sein d'un réseau IP.
+| Réseau
+
+| IAM
+| Identity and Access Management
+| Ensemble de processus et d'outils garantissant que les bonnes personnes accèdent aux bonnes ressources.
+| Cybersécurité
+
+| MFA
+| Multi-Factor Authentication
+| Méthode d'authentification exigeant au moins deux preuves d'identité distinctes avant d'accorder l'accès.
+| Cybersécurité
+
+| DLP
+| Data Loss Prevention
+| Stratégie et outils visant à empêcher la fuite ou l'exfiltration non autorisée de données sensibles.
+| Cybersécurité
+
+| CVE
+| Common Vulnerabilities and Exposures
+| Dictionnaire public répertoriant et identifiant de manière unique les vulnérabilités de sécurité connues.
+| Cybersécurité
+
+| SOC (Sonde)
+| Network Security Sensor / Probe
+| Équipement d'analyse réseau configuré pour capturer, inspecter et remonter le trafic malveillant.
+| Cybersécurité
+
+| PoE
+| Power over Ethernet
+| Technologie permettant d'alimenter un équipement électrique via le câble réseau Ethernet.
+| Connectivité
+
+| RFID
+| Radio Frequency Identification
+| Technologie d'identification automatique utilisant les ondes radio pour lire des données stockées sur une puce.
+| Connectivité
+
+| TSDB
+| Time Series Database
+| Base de données optimisée pour le stockage, l'indexation et l'interrogation de séries temporelles horodatées.
+| Autre
+
+| PromQL
+| Prometheus Query Language
+| Langage de requête fonctionnel permettant de sélectionner et d'agréger des séries temporelles dans Prometheus.
+| Autre
+
+| HTTP
+| HyperText Transfer Protocol
+| Protocole de communication client-serveur utilisé pour le transfert de ressources et l'exposition des endpoints de métriques (`/metrics`).
+| Réseau
+
+| YAML
+| YAML Ain't Markup Language
+| Format de sérialisation de données lisible par l'humain, utilisé pour les fichiers de configuration Prometheus et Docker Compose.
+| Autre
+
+| ARM64
+| Advanced RISC Machine 64-bit
+| Architecture de processeur 64 bits à jeu d'instructions réduit équipant notamment le Raspberry Pi 4B et les passerelles edge.
+| Autre
+
+| RAM
+| Random Access Memory
+| Mémoire vive volatile utilisée par le système d'exploitation et les conteneurs pour exécuter les processus en cours.
+| Autre
+
+| CPU
+| Central Processing Unit
+| Processeur central exécutant les instructions des programmes et des conteneurs sur l'équipement.
+| Autre
+
+| OOM
+| Out Of Memory
+| État critique dans lequel la mémoire vive disponible est épuisée, entraînant l'arrêt forcé de processus par le noyau Linux (*OOM Killer*).
+| Autre
+
+| SoC
+| System on a Chip
+| Circuit intégré regroupant sur une même puce le processeur, la mémoire et les périphériques d'un système embarqué (ex. Broadcom BCM2711 du Raspberry Pi 4).
+| Autre
+|===
